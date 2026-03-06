@@ -2,6 +2,8 @@
 
 ## ✅ Enabled Successfully!
 
+SLHDSA256s-MLKEM1024_X448-Setup Guide
+
 Your Sequoia PQC branch now supports **SLHDSA256s + MLKEM1024_X448** with RFC 9580 (V6) profile!
 
 ## What Works

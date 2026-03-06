@@ -1,166 +1,203 @@
-// openpgp/examples/slhdsa256s_mlkem1024_x448_demo.rs
-// /Users/thor3/Desktop/slhdsa256s_mlkem1024_x448_demo/slhdsa256s_mlkem1024_x448_demo
-//
-// Full end-to-end demo for exactly the configuration in your guide:
-//   • Primary + signing subkey: SLH-DSA-256s
-//   • Encryption subkey: ML-KEM-1024 + X448 hybrid
-//   • V6 certificate (RFC 9580)
-//   • SHA3-512 everywhere
-//   • Cleartext signing + hybrid encryption/decryption
+use std::io::Write;
 
-use std::io::{self, Write};
-
+use anyhow::anyhow;
 use sequoia_openpgp as openpgp;
-use openpgp::cert::{CertBuilder, KeyType}; // Added KeyType
-use openpgp::crypto::Password;
-use openpgp::packet::prelude::*;
-use openpgp::policy::StandardPolicy;
-// Explicitly import the types to avoid "undeclared type" errors
-use openpgp::types::{
-    CipherSuite, HashAlgo, KeyFlags, PublicKeyAlgorithm, SignatureType,
-};
-use openpgp::serialize::SerializeInto;
-use openpgp::parse::Parse;
 
-const P: StandardPolicy = StandardPolicy::new();
+use openpgp::cert::prelude::*;
+use openpgp::packet::{PKESK, SKESK};
+use openpgp::parse::Parse;
+use openpgp::parse::stream::*;
+use openpgp::policy::{Policy, StandardPolicy};
+use openpgp::serialize::stream::*;
+use openpgp::serialize::SerializeInto;
+use openpgp::types::*;
 
 fn main() -> openpgp::Result<()> {
-    println!("╔════════════════════════════════════════════════════════╗");
-    println!("║  SLHDSA256s_MLKEM1024_X448 Composite Certificate       ║");
-    println!("║  V6 Profile (RFC 9580)                                 ║");
-    println!("║  SHA3-512 Hash                                         ║");
-    println!("╚════════════════════════════════════════════════════════╝\n");
+    println!("SLHDSA256s + MLKEM1024_X448 demo");
 
-    // ------------------------------------------------------------------
-    // 1. Generate V6 certificate with exact desired algorithms
-    // ------------------------------------------------------------------
+    let policy = &StandardPolicy::new();
+    let message = b"Hello, Post-Quantum World with SLHDSA256s_MLKEM1024_X448!";
+
     let (cert, _) = CertBuilder::new()
-        .set_cipher_suite(CipherSuite::V6) // forces SHA3-512 + V6 fingerprints
-        .set_primary_key_flags(KeyFlags::empty().set_certification().set_signing())
         .add_userid("Alice <alice@example.com>")
-        // Signing subkey – pure SLH-DSA-256s
-        .add_subkey(
-            KeyFlags::empty().set_signing(),
-            HashAlgo::SHA3_512,
-            KeyType::PublicKeyAlgorithm(PublicKeyAlgorithm::SLH_DSA_256s),
-        )?
-        // Encryption subkey – hybrid ML-KEM-1024 + X448
-        .add_subkey(
+        .set_profile(openpgp::Profile::RFC9580)?
+        .set_primary_key_flags(
             KeyFlags::empty()
-                .set_transport_encryption()
-                .set_storage_encryption(),
-            HashAlgo::SHA3_512,
-            KeyType::PublicKeyAlgorithm(PublicKeyAlgorithm::MLKEM1024_X448),
-        )?
+                .set_certification()
+                .set_signing(),
+        )
+        .set_signing_algorithm(PublicKeyAlgorithm::SLHDSA256s, None, None)
+        .set_encryption_algorithm(PublicKeyAlgorithm::MLKEM1024_X448, None, None)
+        .add_signing_subkey()
+        .add_transport_encryption_subkey()
         .generate()?;
 
-    println!("Algorithm Support:");
-    println!("  ✓ SLH-DSA-256s: YES");
-    println!("  ✓ ML-KEM-1024+X448: YES");
-    println!("  ✓ SHA3-512: YES (automatic with V6)\n");
+    println!("Certificate fingerprint: {}", cert.fingerprint());
+    println!("Primary key: {:?}", cert.primary_key().key().pk_algo());
 
-    println!("Step 1: Generating V6 certificate...");
-    println!("  Certificate fingerprint: {}", cert.fingerprint());
-    println!("  Packet version: V6 ✓");
-    println!("  Primary key: SLHDSA256s");
-    println!("  Number of subkeys: {}", cert.keys().subkeys().count());
-    for (i, sk) in cert.keys().subkeys().enumerate() {
-        println!("  Subkey {}: {}", i, sk.key().algorithm());
+    for (index, subkey) in cert.keys().with_policy(policy, None).subkeys().enumerate() {
+        println!("Subkey {}: {:?}", index, subkey.key().pk_algo());
     }
-    println!();
 
-    // ------------------------------------------------------------------
-    // 2. Export armored keys
-    // ------------------------------------------------------------------
     let public_asc = cert.armored().to_vec()?;
-    let secret_asc = cert.clone().unlock(|| Password::from("")).unwrap().armored().to_vec()?;
-
+    let secret_asc = cert.as_tsk().armored().to_vec()?;
     std::fs::write("slhdsa256s_mlkem1024_x448_public.asc", &public_asc)?;
     std::fs::write("slhdsa256s_mlkem1024_x448_secret.asc", &secret_asc)?;
 
-    println!("Step 2: Exporting to .asc format...");
-    println!("  ✓ Public key: slhdsa256s_mlkem1024_x448_public.asc ({} bytes)", public_asc.len());
-    println!("  ✓ Secret key: slhdsa256s_mlkem1024_x448_secret.asc ({} bytes)", secret_asc.len());
-    println!();
+    let signing_keypair = cert
+        .keys()
+        .with_policy(policy, None)
+        .for_signing()
+        .secret()
+        .next()
+        .ok_or_else(|| anyhow!("No signing key found"))?
+        .key()
+        .clone()
+        .into_keypair()?;
 
-    // ------------------------------------------------------------------
-    // 3. Cleartext signing with SLH-DSA-256s + SHA3-512
-    // ------------------------------------------------------------------
-    let message = "Hello, Post-Quantum World with SLHDSA256s_MLKEM1024_X448!";
-    let mut signer = cert.primary_key().key().clone().into_keypair()?;
-    let sig = openpgp::packet::signature::SignatureBuilder::new(SignatureType::Text)
-        .set_hash_algo(HashAlgo::SHA3_512)
-        .sign_message(&mut signer, message.as_bytes())?;
+    let mut signed_message = Vec::new();
+    {
+        let message_writer = Message::new(&mut signed_message);
+        let message_writer = Armorer::new(message_writer)
+            .kind(openpgp::armor::Kind::Message)
+            .build()?;
 
-    let cleartext = format!("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA3-512\n\n{}\n{}", message, sig.armored());
+        let mut signer = Signer::new(message_writer, signing_keypair)?
+            .cleartext()
+            .hash_algo(HashAlgorithm::SHA3_512)?
+            .build()?;
 
-    std::fs::write("slhdsa256s_cleartext_signed.asc", cleartext.as_bytes())?;
-    println!("Step 3: Cleartext signing with SLH-DSA-256s...");
-    println!("  ✓ Cleartext signed: slhdsa256s_cleartext_signed.asc ({} bytes)", cleartext.len());
-    println!("  ✓ Hash algorithm: SHA3-512");
-    println!();
-
-    // ------------------------------------------------------------------
-    // 4. Verify the cleartext signature
-    // ------------------------------------------------------------------
-    let parsed = Parse::from_bytes(cleartext.as_bytes())?.into_cleartext_signed();
-    let mut valid = 0;
-    for (i, sig) in parsed.signatures().enumerate() {
-        if sig.verify_message(cert.primary_key().key(), message.as_bytes()).is_ok() {
-            valid += 1;
-        }
+        signer.write_all(message)?;
+        signer.finalize()?;
     }
-    println!("Step 4: Verifying cleartext signature...");
-    if valid > 0 {
-        println!("  ✓ Valid signature from: {}", cert.fingerprint());
-        println!("  ✓ Algorithm: SLHDSA256s");
-        println!("  ✓ Message: \"{}\"", message);
-    }
-    println!();
 
-    // ------------------------------------------------------------------
-    // 5. Encrypt with ML-KEM-1024+X448 hybrid subkey
-    // ------------------------------------------------------------------
-    let recipients = cert.keys().with_policy(&P, None)?.for_transport_encryption();
+    std::fs::write("slhdsa256s_cleartext_signed.asc", &signed_message)?;
+
+    let helper = VerifyHelper { cert: &cert };
+    let mut verifier = VerifierBuilder::from_bytes(&signed_message)?
+        .with_policy(policy, None, helper)?;
+    let mut verified_message = Vec::new();
+    std::io::copy(&mut verifier, &mut verified_message)?;
+
+    println!("Verified cleartext signature");
+    println!("Verified message: {}", String::from_utf8_lossy(&verified_message));
+
+    let recipients = cert
+        .keys()
+        .with_policy(policy, None)
+        .supported()
+        .alive()
+        .revoked(false)
+        .for_transport_encryption();
+
     let mut ciphertext = Vec::new();
     {
-        let mut w = openpgp::armor::Writer::new(&mut ciphertext, openpgp::armor::Kind::Message)?;
-        let mut enc = openpgp::crypto::Encryptor::for_recipients(&P, recipients)?;
-        let mut w2 = enc.message(&mut w)?;
-        w2.write_all(message.as_bytes())?;
-        w2.finish()?;
-        w.finish()?;
+        let message_writer = Message::new(&mut ciphertext);
+        let message_writer = Armorer::new(message_writer)
+            .kind(openpgp::armor::Kind::Message)
+            .build()?;
+        let message_writer = Encryptor::for_recipients(message_writer, recipients).build()?;
+        let mut literal_writer = LiteralWriter::new(message_writer).build()?;
+
+        literal_writer.write_all(message)?;
+        literal_writer.finalize()?;
     }
 
     std::fs::write("slhdsa256s_mlkem1024_encrypted.asc", &ciphertext)?;
-    println!("Step 5: Encrypting with ML-KEM-1024+X448...");
-    println!(" ✓ Encrypted: slhdsa256s_mlkem1024_encrypted.asc ({} bytes)", ciphertext.len());
-    println!("  ✓ Algorithm: ML-KEM-1024+X448");
-    println!();
 
-    // ------------------------------------------------------------------
-    // 6. Decrypt
-    // ------------------------------------------------------------------
-    let mut decryptor = cert.clone().into_keypair()?;
-    let parsed = Parse::from_bytes(&ciphertext)?.into_message();
+    let helper = DecryptHelper { cert: &cert, policy };
+    let mut decryptor = DecryptorBuilder::from_bytes(&ciphertext)?
+        .with_policy(policy, None, helper)?;
     let mut plaintext = Vec::new();
-    let mut dec = openpgp::crypto::Decryptor::from_message(&P, parsed, &mut decryptor)?;
-    dec.decrypt(&mut plaintext, &mut |_| Ok(()))?;
+    std::io::copy(&mut decryptor, &mut plaintext)?;
 
-    println!("Step 6: Decrypting...");
-    println!("  ✓ Decrypted with: MLKEM1024_X448");
-    println!("  ✓ Message: \"{}\"", String::from_utf8_lossy(&plaintext));
-    println!();
-
-    println!("╔════════════════════════════════════════════════════════╗");
-    println!("║  SUCCESS - All operations completed!                  ║");
-    println!("╠════════════════════════════════════════════════════════╣");
-    println!("║  Certificate: SLHDSA256s_MLKEM1024_X448                ║");
-    println!("║  Profile: V6 (RFC 9580)                                ║");
-    println!("║  Hash: SHA3-512                                        ║");
-    println!("║  Signing: SLH-DSA-256s ✓                              ║");
-    println!("║  Encryption: ML-KEM-1024+X448 ✓                        ║");
-    println!("╚════════════════════════════════════════════════════════╝");
+    println!("Decrypted message: {}", String::from_utf8_lossy(&plaintext));
 
     Ok(())
+}
+
+struct VerifyHelper<'a> {
+    cert: &'a openpgp::Cert,
+}
+
+impl VerificationHelper for VerifyHelper<'_> {
+    fn get_certs(&mut self, _ids: &[openpgp::KeyHandle]) -> openpgp::Result<Vec<openpgp::Cert>> {
+        Ok(vec![self.cert.clone()])
+    }
+
+    fn check(&mut self, structure: MessageStructure) -> openpgp::Result<()> {
+        for layer in structure {
+            if let MessageLayer::SignatureGroup { results } = layer {
+                for result in results {
+                    match result {
+                        Ok(good) => {
+                            if good.ka.key().pk_algo() == PublicKeyAlgorithm::SLHDSA256s {
+                                return Ok(());
+                            }
+                            return Err(anyhow!("Unexpected signing algorithm"));
+                        }
+                        Err(err) => return Err(anyhow!("{}", err)),
+                    }
+                }
+            }
+        }
+
+        Err(anyhow!("No signature found"))
+    }
+}
+
+struct DecryptHelper<'a> {
+    cert: &'a openpgp::Cert,
+    policy: &'a dyn Policy,
+}
+
+impl VerificationHelper for DecryptHelper<'_> {
+    fn get_certs(&mut self, _ids: &[openpgp::KeyHandle]) -> openpgp::Result<Vec<openpgp::Cert>> {
+        Ok(Vec::new())
+    }
+
+    fn check(&mut self, _structure: MessageStructure) -> openpgp::Result<()> {
+        Ok(())
+    }
+}
+
+impl DecryptionHelper for DecryptHelper<'_> {
+    fn decrypt(
+        &mut self,
+        pkesks: &[PKESK],
+        _skesks: &[SKESK],
+        sym_algo: Option<SymmetricAlgorithm>,
+        decrypt: &mut dyn FnMut(Option<SymmetricAlgorithm>, &openpgp::crypto::SessionKey) -> bool,
+    ) -> openpgp::Result<Option<openpgp::Cert>> {
+        for pkesk in pkesks {
+            let keypairs = self
+                .cert
+                .keys()
+                .with_policy(self.policy, None)
+                .supported()
+                .alive()
+                .revoked(false)
+                .for_transport_encryption()
+                .secret()
+                .filter_map(|ka| ka.key().clone().into_keypair().ok());
+
+            for mut keypair in keypairs {
+                if pkesk
+                    .decrypt(&mut keypair, sym_algo)
+                    .map(|(algo, session_key)| {
+                        if keypair.public().pk_algo() != PublicKeyAlgorithm::MLKEM1024_X448 {
+                            return false;
+                        }
+
+                        decrypt(algo, &session_key)
+                    })
+                    .unwrap_or(false)
+                {
+                    return Ok(Some(self.cert.clone()));
+                }
+            }
+        }
+
+        Err(anyhow!("Decryption failed"))
+    }
 }
